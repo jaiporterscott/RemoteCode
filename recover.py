@@ -14,6 +14,12 @@ already had (Claude writes it into the transcript, so it outlives the crash).
 That matches the `rc-<agentkey>-…` form the web UI parses while keeping each
 thread recognisable instead of a bare sequence number.
 
+Each conversation is relaunched with the agent it ran on: one whose transcript
+records the local Glimmer model goes back to the `claude-glimmer` agent (plain
+`claude` would put it on the Anthropic connection under a model name Anthropic
+does not serve), and while that server is not answering it is left dormant
+rather than started on the wrong backend.
+
 Only conversations whose working directory is one of RemoteCode's configured
 projects are restored, so scratch/subagent transcripts are ignored.
 
@@ -22,11 +28,13 @@ Controlled by environment:
   REMOTECODE_RECOVER_HOURS  float  lookback window in hours          (default 48)
                                    — only sessions active within this window are
                                    restored, so ancient threads stay dormant.
+  REMOTECODE_GLIMMER_HEALTH url    the local Glimmer server's health URL
+                                   (default http://127.0.0.1:8096/health)
   REMOTECODE_RECOVER_MAX    int    safety cap on sessions restored   (default 8)
                                    — this is the real bound now that sessions
                                    are no longer collapsed one-per-directory.
 """
-import os, glob, json, re, subprocess, time
+import os, glob, json, re, subprocess, time, urllib.request
 
 import config
 import claude_data as cd
@@ -84,6 +92,44 @@ def _scan(path: str, max_lines: int = 80):
 # the LAST such record wins.  We substring-test before parsing to stay cheap on
 # multi-megabyte transcripts.
 _NAME_KEYS = (("ai-title", "aiTitle"), ("agent-name", "agentName"))
+
+
+# The model a conversation ran on is in every assistant message ("model":"...").
+# The last real one wins (a session can switch model); "<synthetic>" records are
+# Claude's own placeholders, not a model.
+_MODEL_RE = re.compile(r'"model":"([^"]+)"')
+GLIMMER_MODEL_PREFIX = "muse-glimmer"
+GLIMMER_AGENT_KEY = "claude-glimmer"
+
+
+def _model(path: str) -> str:
+    """The model of the newest assistant message in a transcript ("" if none)."""
+    found = ""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if '"assistant"' not in line or '"model":"' not in line:
+                    continue
+                for m in _MODEL_RE.findall(line):
+                    if not m.startswith("<"):
+                        found = m
+    except OSError:
+        return ""
+    return found
+
+
+def agent_key_for_model(model: str) -> str:
+    """Which RemoteCode agent resumes a conversation that ran on `model`."""
+    return GLIMMER_AGENT_KEY if (model or "").startswith(GLIMMER_MODEL_PREFIX) else "claude"
+
+
+def _glimmer_up(timeout: float = 3.0) -> bool:
+    url = os.environ.get("REMOTECODE_GLIMMER_HEALTH", "http://127.0.0.1:8096/health")
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as r:
+            return 200 <= r.status < 300
+    except Exception:
+        return False
 
 
 def _title(path: str) -> str:
@@ -189,7 +235,8 @@ def candidates(projects: dict, lookback_hours=None, now=None, exclude=None):
         if rp not in dir2key:                      # only configured projects
             continue
         out.append({"project": dir2key[rp], "cwd": rp, "session_id": sid,
-                    "mtime": st.st_mtime, "label": label, "title": _title(jf)})
+                    "mtime": st.st_mtime, "label": label, "title": _title(jf),
+                    "model": _model(jf)})
     out.sort(key=lambda c: c["mtime"], reverse=True)
     return out
 
@@ -235,10 +282,11 @@ def recover(dry_run: bool = False, lookback_hours=None, projects=None):
 
     Returns one record per candidate describing what happened:
         {name, project, session_id, label, action}
-    action ∈ {restored, planned, exists, skipped-live, error}
+    action ∈ {restored, planned, exists, skipped-live, skipped-backend-down, error}
     """
     projects = config.load_projects() if projects is None else projects
-    agent = config.agent_by_key("claude") or {"cmd": "claude", "provider": "claude"}
+    default_agent = config.agent_by_key("claude") or {"key": "claude", "cmd": "claude", "provider": "claude"}
+    glimmer_up = None   # probed once, only if a Glimmer conversation is a candidate
 
     live = set(cd.live_sessions().keys())
     cands = candidates(projects, lookback_hours=lookback_hours, exclude=live)[:_cap()]
@@ -257,6 +305,23 @@ def recover(dry_run: bool = False, lookback_hours=None, projects=None):
             rec["action"] = "exists"
             results.append(rec)
             continue
+        # The agent it ran on. A Glimmer conversation never falls back to plain claude.
+        key = agent_key_for_model(c.get("model", ""))
+        rec["agent"] = key
+        agent = default_agent
+        if key != "claude":
+            agent = config.agent_by_key(key)
+            if agent is None:
+                rec["action"] = "error"
+                rec["error"] = f"model {c.get('model')!r} needs agent {key!r}, which is not configured"
+                results.append(rec)
+                continue
+            if glimmer_up is None:
+                glimmer_up = _glimmer_up()
+            if not glimmer_up and not dry_run:
+                rec["action"] = "skipped-backend-down"
+                results.append(rec)
+                continue
         name = _pane_name(agent.get("key", "claude"), c, taken, stored)
         rec["name"] = name
         if dry_run:
